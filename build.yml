@@ -1,0 +1,172 @@
+name: Build Slider15
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unpack project zip if needed
+        run: |
+          if [ ! -f Makefile ]; then
+            for z in *.zip; do unzip -o "$z"; done
+          fi
+          if [ -d Slider15 ] && [ -f Slider15/Makefile ]; then
+            cp -R Slider15/. .
+          fi
+          ls -la
+          test -f Makefile
+          test -f Slider15.plist
+          # Permission normalisation (device-proven rules):
+          # - every plist must be 644: a 640 root:wheel plist can make
+          #   the loader (running as mobile) skip the tweak entirely.
+          # - every folder must be 755: a 750 folder makes the Settings
+          #   app unable to read the prefs bundle at all.
+          find . -type d -not -path './.git*' -exec chmod 755 {} +
+          find . -name '*.plist' -not -path './.git*' -exec chmod 644 {} +
+          ls -l Slider15.plist prefs/Resources/Root.plist prefs/entry.plist
+
+      - name: Install build tools (ldid, dpkg)
+        run: |
+          brew install ldid dpkg || brew install ldid dpkg
+          which ldid
+          which dpkg-deb || true
+
+      - name: Install Theos
+        run: |
+          export THEOS="$HOME/theos"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          rm -rf "$THEOS/sdks"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$THEOS/sdks"
+          git -C "$THEOS/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          ls "$THEOS/sdks"
+          xcodebuild -version
+
+      - name: Fetch Powercuts library (official .deb)
+        run: |
+          # Slider15 links against libpowercuts.dylib from the official
+          # Powercuts (Rootless) 1.2.2 package. The SHA256 below is the
+          # value published in the repo's own Packages index.
+          curl -sL -o powercuts.deb https://repo.anthopak.dev/pkg/com.anthopak.powercuts-rootless.deb
+          echo "c0d1ef28d18c4bf2c130e00fb0aa38d11e765a863df5d59e4f73fedc5650233c  powercuts.deb" | shasum -a 256 -c -
+          rm -rf powercuts_x && mkdir powercuts_x
+          (cd powercuts_x && ar x ../powercuts.deb && tar xzf data.tar.gz)
+          find powercuts_x -name 'libpowercuts.dylib'
+          cp powercuts_x/var/jb/usr/lib/libpowercuts.dylib "$THEOS/lib/"
+          ls -l "$THEOS/lib/libpowercuts.dylib"
+          file "$THEOS/lib/libpowercuts.dylib"
+
+      - name: Build package (rootless, arm64)
+        run: |
+          set -o pipefail
+          make clean
+          make package FINALPACKAGE=1 2>&1 | tee build.log
+          ls -lh packages/
+
+      - name: Inspect Debian package
+        run: |
+          set -e
+          DEB="$(ls packages/*.deb | head -n 1)"
+          echo "DEB=$DEB"
+          {
+            echo "=== Package file ==="
+            echo "$DEB"
+            echo
+            echo "=== Control metadata (dpkg-deb -f) ==="
+            dpkg-deb -f "$DEB"
+            echo
+            echo "=== Contents (dpkg-deb -c) ==="
+            dpkg-deb -c "$DEB"
+            echo
+            echo "=== Required files check ==="
+            dpkg-deb -c "$DEB" | grep -E "Slider15\.dylib" || { echo "MISSING: Slider15.dylib"; exit 1; }
+            dpkg-deb -c "$DEB" | grep -E "Slider15\.plist" || { echo "MISSING: Slider15.plist"; exit 1; }
+            dpkg-deb -c "$DEB" | grep -E "Slider15Prefs" || { echo "MISSING: Slider15Prefs bundle"; exit 1; }
+            echo "dylib, plist and prefs bundle are present."
+            echo
+            echo "=== Rootless layout check (paths must live under ./var/jb) ==="
+            dpkg-deb -c "$DEB" | grep -q "var/jb/Library/MobileSubstrate/DynamicLibraries/Slider15.dylib" \
+              && echo "Rootless layout OK" || { echo "Rootless layout NG"; exit 1; }
+            echo
+            echo "=== Filter plist permission check (must be 644) ==="
+            dpkg-deb -c "$DEB" | grep -E "Slider15\.plist" | grep -q "^-rw-r--r--" \
+              && echo "Plist permission OK: 644" || { echo "Plist permission NG: not 644"; exit 1; }
+            echo
+            echo "=== Prefs folder permission check (must be 755) ==="
+            dpkg-deb -c "$DEB" | grep -E "Slider15Prefs\.bundle/$" | grep -q "^drwxr-xr-x" \
+              && echo "Bundle folder permission OK: 755" || { echo "Bundle folder permission NG: not 755"; exit 1; }
+            dpkg-deb -c "$DEB" | grep -E "PreferenceLoader/Preferences/$" | grep -q "^drwxr-xr-x" \
+              && echo "PreferenceLoader folder permission OK: 755" || { echo "PreferenceLoader folder permission NG"; exit 1; }
+            echo
+            echo "=== Extract and inspect ==="
+            rm -rf pkg_inspect && mkdir -p pkg_inspect
+            dpkg-deb -x "$DEB" pkg_inspect
+            find pkg_inspect -type f | sort
+            echo
+            echo "=== Filter plist contents ==="
+            PLIST_PATH="$(find pkg_inspect -name 'Slider15.plist' | head -n 1)"
+            echo "Plist path in package: $PLIST_PATH"
+            cat "$PLIST_PATH"
+            grep -q "com.apple.springboard" "$PLIST_PATH" && echo "Filter target OK: SpringBoard"
+            grep -q "com.apple.WorkflowKit.BackgroundShortcutRunner" "$PLIST_PATH" && echo "Filter target OK: BackgroundShortcutRunner"
+            echo
+            echo "=== Dylib architecture (must be arm64) ==="
+            DYLIB_PATH="$(find pkg_inspect -name 'Slider15.dylib' | head -n 1)"
+            echo "Dylib path in package: $DYLIB_PATH"
+            file "$DYLIB_PATH"
+            (lipo -info "$DYLIB_PATH" || true)
+            lipo -info "$DYLIB_PATH" | grep -q "arm64" || { echo "Architecture NG: not arm64"; exit 1; }
+            echo
+            echo "=== Dylib linked libraries (otool -L) ==="
+            (otool -L "$DYLIB_PATH" || true)
+            otool -L "$DYLIB_PATH" | grep -q "libpowercuts" \
+              && echo "Link OK: libpowercuts" || { echo "Link NG: libpowercuts not linked"; exit 1; }
+            echo
+            echo "=== Prefs bundle architecture ==="
+            PREFS_BIN="$(find pkg_inspect -path '*Slider15Prefs*' -type f ! -name '*.plist' | head -n 1)"
+            echo "Prefs binary: $PREFS_BIN"
+            file "$PREFS_BIN"
+            echo
+            echo "=== Forbidden control check (PSLinkListCell/PSListItemsController crash Settings on this device) ==="
+            if grep -R "PSLinkListCell\|PSListItemsController" pkg_inspect; then
+              echo "Forbidden prefs control found"; exit 1
+            fi
+            echo "Forbidden control check OK"
+          } 2>&1 | tee inspection_report.txt
+          cp "$DEB" Slider15_Dopamine_Rootless.deb
+
+      - name: Prepare source ZIP
+        run: |
+          rm -rf source_zip && mkdir -p source_zip/Slider15
+          cp -R Makefile control Tweak.x Powercuts.h S15Manager.h S15Manager.m S15SliderAction.h S15SliderAction.m Slider15.plist README_JP.md DESIGN.md prefs .github source_zip/Slider15/
+          (cd source_zip && zip -r ../Slider15_Source.zip Slider15)
+          ls -lh Slider15_Source.zip Slider15_Dopamine_Rootless.deb build.log inspection_report.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SLIDER15-0.1.0-rootless
+          path: |
+            Slider15_Dopamine_Rootless.deb
+            Slider15_Source.zip
+            build.log
+            inspection_report.txt
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slider15-build-log-failure
+          path: |
+            build.log
+            inspection_report.txt
+          if-no-files-found: ignore
